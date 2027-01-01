@@ -68,10 +68,13 @@ ACL/
 ├── cmake/
 │   └── jyoushitou-acl-config.cmake.in
 ├── include/
-│   ├── Acl.h                      # 公开接口
+│   ├── Acl.h                      # 规则引擎接口 acl::Acl
+│   ├── AclTypes.h                 # 公共类型：Decision / MatchMode 枚举，Requirement / Subject / Result 结构体
 │   └── AclExport.h                # 随源码提供的导出宏头（不依赖 CMake 生成）
 ├── source/
-│   └── Acl.cpp                    # 实现
+│   ├── Acl.cpp                    # 规则引擎实现
+│   ├── AclTypes.cpp               # 公共类型与 Requirement 工厂实现
+│   └── AclDetail.h                # 内部校验辅助（不安装）
 ├── example/
 │   ├── CMakeLists.txt
 │   └── main.cpp                   # acl_example：演示 + 测试样例
@@ -145,7 +148,7 @@ Windows 下示例构建完成后会把运行所需的 `Utils.dll`（动态库配
 cmake --install build --config Release --prefix .\out
 ```
 
-安装内容包含 `Acl.lib`（或 `Acl.dll`）、公开头文件 `Acl.h` / `AclExport.h`、CMake 包配置和导出的 `jyoushitou-acl-targets.cmake`。
+安装内容包含 `Acl.lib`（或 `Acl.dll`）、公开头文件 `Acl.h` / `AclTypes.h` / `AclExport.h`、CMake 包配置和导出的 `jyoushitou-acl-targets.cmake`。
 
 下游工程：
 

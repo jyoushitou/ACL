@@ -11,41 +11,13 @@
 #include <stdexcept>
 #include <utility>
 
+#include "AclDetail.h"
 #include "Utils.h"
 
 namespace acl
 {
     namespace
     {
-        /// @brief 检查匹配方式是否为已定义的值
-        bool IsValidMatchMode(MatchMode mode) noexcept
-        {
-            return mode == MatchMode::AnyOf || mode == MatchMode::AllOf;
-        }
-
-        /// @brief 校验角色/权限名称都是非空字符串
-        void EnsureValidNames(const std::vector<std::string>& names, const char* kind)
-        {
-            for (const std::string& name : names)
-            {
-                if (name.empty())
-                {
-                    throw std::invalid_argument(std::string(kind) + " name must not be empty");
-                }
-            }
-        }
-
-        /// @brief 校验工厂方法收到的列表非空且名称合法
-        std::vector<std::string> RequireNonEmptyNames(std::vector<std::string> names, const char* kind)
-        {
-            if (names.empty())
-            {
-                throw std::invalid_argument(std::string(kind) + " list must not be empty");
-            }
-            EnsureValidNames(names, kind);
-            return names;
-        }
-
         /// @brief 主体是否拥有指定名称（精确、区分大小写）
         bool ContainsName(const std::vector<std::string>& owned, std::string_view required) noexcept
         {
@@ -130,76 +102,19 @@ namespace acl
         }
     } // namespace
 
-    const char* toString(Decision decision) noexcept
-    {
-        switch (decision)
-        {
-        case Decision::Allow:
-            return "Allow";
-        case Decision::Unauthenticated:
-            return "Unauthenticated";
-        case Decision::Forbidden:
-            return "Forbidden";
-        }
-        return "Unknown";
-    }
-
-    Requirement Requirement::publicAccess()
-    {
-        Requirement requirement;
-        requirement.require_authentication = false;
-        return requirement;
-    }
-
-    Requirement Requirement::authenticatedOnly()
-    {
-        return Requirement{};
-    }
-
-    Requirement Requirement::anyRole(std::vector<std::string> roles)
-    {
-        Requirement requirement;
-        requirement.roles = RequireNonEmptyNames(std::move(roles), "role");
-        requirement.role_match = MatchMode::AnyOf;
-        return requirement;
-    }
-
-    Requirement Requirement::allRoles(std::vector<std::string> roles)
-    {
-        Requirement requirement;
-        requirement.roles = RequireNonEmptyNames(std::move(roles), "role");
-        requirement.role_match = MatchMode::AllOf;
-        return requirement;
-    }
-
-    Requirement Requirement::anyPermission(std::vector<std::string> permissions)
-    {
-        Requirement requirement;
-        requirement.permissions = RequireNonEmptyNames(std::move(permissions), "permission");
-        requirement.permission_match = MatchMode::AnyOf;
-        return requirement;
-    }
-
-    Requirement Requirement::allPermissions(std::vector<std::string> permissions)
-    {
-        Requirement requirement;
-        requirement.permissions = RequireNonEmptyNames(std::move(permissions), "permission");
-        requirement.permission_match = MatchMode::AllOf;
-        return requirement;
-    }
-
     void Acl::addRule(std::string action, Requirement requirement)
     {
         if (action.empty())
         {
             throw std::invalid_argument("action must not be empty");
         }
-        if (!IsValidMatchMode(requirement.role_match) || !IsValidMatchMode(requirement.permission_match))
+        if (!detail::IsValidMatchMode(requirement.role_match) ||
+            !detail::IsValidMatchMode(requirement.permission_match))
         {
             throw std::invalid_argument("invalid match mode");
         }
-        EnsureValidNames(requirement.roles, "role");
-        EnsureValidNames(requirement.permissions, "permission");
+        detail::EnsureValidNames(requirement.roles, "role");
+        detail::EnsureValidNames(requirement.permissions, "permission");
         if (!requirement.require_authentication &&
             (!requirement.roles.empty() || !requirement.permissions.empty()))
         {

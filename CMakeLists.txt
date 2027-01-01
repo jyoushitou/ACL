@@ -77,7 +77,10 @@ message(STATUS "Utils 组件: jyoushitou-utils（目标 jyoushitou::Utils）")
 add_library(Acl
     ${ACL_LIBRARY_TYPE}
     source/Acl.cpp
+    source/AclTypes.cpp
+    source/AclDetail.h
     include/Acl.h
+    include/AclTypes.h
     include/AclExport.h
 )
 add_library(jyoushitou::Acl ALIAS Acl)
