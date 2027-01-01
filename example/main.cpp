@@ -104,22 +104,134 @@ namespace
     }
 
     /// @brief 运行一个场景，并用 Utils 统一输出打印机器可解析的标记
-    void PrintResult(const Scenario& scenario)
+    void PrintResult(const Scenario& scenario, const acl::Acl& policy)
     {
-        const acl::Acl policy = BuildPolicy(scenario.removePublicRule);
         const acl::Result result = policy.check(scenario.action, scenario.subject);
         Utils::Out::Release::outMsg("ACL_RESULT case=" + scenario.name +
                                     " decision=" + acl::toString(result.decision) + " reason=" + result.reason);
     }
 
+    /// @brief 命令行选项
+    struct Options
+    {
+        enum class Mode
+        {
+            RunAll,
+            RunCase,
+            List,
+            Help
+        };
+
+        Mode mode = Mode::RunAll;
+        std::string case_name;
+        std::string rules_path;
+        bool rules_specified = false;
+    };
+
+    /// @brief 解析命令行选项；--rules 可单独使用或与 --case 组合
+    bool ParseOptions(int argc, char** argv, Options& options, std::string& error)
+    {
+        bool mode_specified = false;
+        for (int index = 1; index < argc; ++index)
+        {
+            const std::string argument(argv[index]);
+            if (argument == "--rules")
+            {
+                if (options.rules_specified)
+                {
+                    error = "--rules specified more than once";
+                    return false;
+                }
+                if (index + 1 >= argc)
+                {
+                    error = "--rules requires a file path";
+                    return false;
+                }
+                options.rules_path = argv[++index];
+                options.rules_specified = true;
+            }
+            else if (argument == "--case")
+            {
+                if (mode_specified)
+                {
+                    error = "--case cannot be combined with another mode";
+                    return false;
+                }
+                if (index + 1 >= argc)
+                {
+                    error = "--case requires exactly one scenario name";
+                    return false;
+                }
+                options.mode = Options::Mode::RunCase;
+                options.case_name = argv[++index];
+                mode_specified = true;
+            }
+            else if (argument == "--list")
+            {
+                if (mode_specified)
+                {
+                    error = "--list cannot be combined with another mode";
+                    return false;
+                }
+                options.mode = Options::Mode::List;
+                mode_specified = true;
+            }
+            else if (argument == "--help" || argument == "-h")
+            {
+                if (mode_specified)
+                {
+                    error = "--help cannot be combined with another mode";
+                    return false;
+                }
+                options.mode = Options::Mode::Help;
+                mode_specified = true;
+            }
+            else
+            {
+                error = "unknown option: " + argument;
+                return false;
+            }
+        }
+        if (options.rules_specified &&
+            (options.mode == Options::Mode::List || options.mode == Options::Mode::Help))
+        {
+            error = "--rules can only be used when evaluating rules";
+            return false;
+        }
+        return true;
+    }
+
+    /// @brief 运行全部场景；loadedPolicy 非空时使用文件规则，否则使用每个场景的内置规则
+    void PrintAll(const std::vector<Scenario>& scenarios, const acl::Acl* loadedPolicy)
+    {
+        for (const Scenario& scenario : scenarios)
+        {
+            if (loadedPolicy != nullptr)
+            {
+                PrintResult(scenario, *loadedPolicy);
+                continue;
+            }
+            const acl::Acl policy = BuildPolicy(scenario.removePublicRule);
+            PrintResult(scenario, policy);
+        }
+    }
+
     /// @brief 运行指定场景；不存在时打印 ACL_ERROR 并返回 2
-    int RunOne(const std::vector<Scenario>& scenarios, const std::string& name)
+    int RunOne(const std::vector<Scenario>& scenarios, const std::string& name, const acl::Acl* loadedPolicy)
     {
         for (const Scenario& scenario : scenarios)
         {
             if (scenario.name == name)
             {
-                PrintResult(scenario);
+                if (loadedPolicy != nullptr)
+                {
+                    PrintResult(scenario, *loadedPolicy);
+                }
+                else
+                {
+                    const acl::Acl policy = BuildPolicy(scenario.removePublicRule);
+                    PrintResult(scenario, policy);
+                }
                 return 0;
             }
         }
@@ -130,8 +242,9 @@ namespace
     /// @brief 打印命令行用法
     void PrintUsage()
     {
-        Utils::Out::Release::outMsg("用法: acl_example [--list | --case <name> | --help]");
+        Utils::Out::Release::outMsg("用法: acl_example [--rules <path>] [--list | --case <name> | --help]");
         Utils::Out::Release::outMsg("  不带参数      运行全部示例场景");
+        Utils::Out::Release::outMsg("  --rules <path> 从 .json / .txt / .text 加载规则后判定（替换内置规则）");
         Utils::Out::Release::outMsg("  --list        每行输出一个场景名：ACL_CASE <name>");
         Utils::Out::Release::outMsg("  --case <name> 运行指定场景，输出 ACL_RESULT 标记");
         Utils::Out::Release::outMsg("  --help        显示本帮助");
@@ -147,52 +260,48 @@ int main(int argc, char** argv)
 
     try
     {
-        const std::vector<Scenario> scenarios = BuildScenarios();
-        if (argc == 1)
+        Options options;
+        std::string option_error;
+        if (!ParseOptions(argc, argv, options, option_error))
         {
-            for (const Scenario& scenario : scenarios)
-            {
-                PrintResult(scenario);
-            }
-            return 0;
+            Utils::Out::Release::outErr("ACL_ERROR " + option_error);
+            return 2;
         }
 
-        const std::string option(argv[1]);
-        if (option == "--list")
+        const std::vector<Scenario> scenarios = BuildScenarios();
+        if (options.mode == Options::Mode::Help)
         {
-            if (argc != 2)
-            {
-                Utils::Out::Release::outErr("ACL_ERROR --list does not accept extra arguments");
-                return 2;
-            }
+            PrintUsage();
+            return 0;
+        }
+        if (options.mode == Options::Mode::List)
+        {
             for (const Scenario& scenario : scenarios)
             {
                 Utils::Out::Release::outMsg("ACL_CASE " + scenario.name);
             }
             return 0;
         }
-        if (option == "--case")
+
+        acl::Acl loaded_policy;
+        const acl::Acl* loaded_policy_ptr = nullptr;
+        if (options.rules_specified)
         {
-            if (argc != 3)
+            std::string load_error;
+            if (!loaded_policy.loadFromFile(options.rules_path, &load_error))
             {
-                Utils::Out::Release::outErr("ACL_ERROR --case requires exactly one scenario name");
+                Utils::Out::Release::outErr("ACL_ERROR " + load_error);
                 return 2;
             }
-            return RunOne(scenarios, argv[2]);
-        }
-        if (option == "--help" || option == "-h")
-        {
-            if (argc != 2)
-            {
-                Utils::Out::Release::outErr("ACL_ERROR --help does not accept extra arguments");
-                return 2;
-            }
-            PrintUsage();
-            return 0;
+            loaded_policy_ptr = &loaded_policy;
         }
 
-        Utils::Out::Release::outErr("ACL_ERROR unknown option: " + option);
-        return 2;
+        if (options.mode == Options::Mode::RunCase)
+        {
+            return RunOne(scenarios, options.case_name, loaded_policy_ptr);
+        }
+        PrintAll(scenarios, loaded_policy_ptr);
+        return 0;
     }
     catch (const std::exception& error)
     {

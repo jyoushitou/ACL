@@ -1,0 +1,39 @@
+[
+  {
+    "action": "health.check",
+    "require_authentication": false
+  },
+  {
+    "action": "profile.view"
+  },
+  {
+    "action": "course.edit",
+    "permissions": ["course.edit"],
+    "permission_match": "any"
+  },
+  {
+    "action": "report.export",
+    "permissions": ["report.read", "report.export"],
+    "permission_match": "all"
+  },
+  {
+    "action": "admin.users.list",
+    "roles": ["admin", "operator"],
+    "role_match": "any"
+  },
+  {
+    "action": "audit.review",
+    "roles": ["auditor", "security"],
+    "role_match": "all"
+  },
+  {
+    "action": "billing.refund",
+    "roles": ["finance"],
+    "permissions": ["billing.refund"]
+  },
+  {
+    "action": "course.archive",
+    "permissions": ["course.archive"],
+    "permission_match": "any"
+  }
+]

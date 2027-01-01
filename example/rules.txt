@@ -1,0 +1,13 @@
+# ACL 示例规则：每行一条，格式说明见 README
+# <action> public
+# <action> authenticated
+# <action> role:any|role:all <role...> permission:any|permission:all <permission...>
+
+health.check      public
+profile.view      authenticated
+course.edit       permission:any course.edit
+report.export     permission:all report.read report.export
+admin.users.list  role:any admin operator
+audit.review      role:all auditor security
+billing.refund    role:any finance permission:any billing.refund
+course.archive    permission:any course.archive

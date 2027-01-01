@@ -22,6 +22,7 @@
 - **通用规则引擎**：动作名是任意字符串，可以是命令名、HTTP 路由、业务动作等；与命令号、Protobuf 无关。
 - **多种要求**：公开访问、仅需登录、任意/全部角色、任意/全部权限码；角色与权限两个维度可以组合。
 - **默认拒绝**：动作没有登记规则时返回 `Forbidden`；`addRule` 对同名动作覆盖旧规则，另提供 `removeRule`、`hasRule`、`clear`。
+- **文件驱动规则**：支持 JSON 和文本（`.txt` / `.text`）规则文件，`loadFromFile` 按扩展名自动识别；文件读取与 JSON 解析直接复用 vcpkg `jyoushitou-utils` 的 `Utils::File::Json` / `Utils::File::Input`。
 - **纯判定实现**：权限获取、权限缓存、账号状态和数据范围由调用方处理，ACL 只判断传入的 `Subject`，不产生 RPC。
 - **C++17、无第三方协议依赖**：支持 MSVC / GCC / Clang，支持静态库和动态库。
 - **CMake 组件**：支持 `install` + `find_package(jyoushitou-acl CONFIG REQUIRED)`，导入目标为 `jyoushitou::Acl`。
@@ -60,6 +61,91 @@
 
 `Requirement::anyRole` / `allRoles` / `anyPermission` / `allPermissions` 的列表不能为空，名称不能为空字符串；`addRule` 也会校验这些条件并抛出 `std::invalid_argument`。
 
+## 从文件加载规则
+
+`acl::Acl` 提供三个加载接口：
+
+```cpp
+acl::Acl policy;
+std::string error;
+
+if (!policy.loadFromFile("rules.json", &error))  { /* error 为失败原因 */ }
+if (!policy.loadFromJsonFile("rules.json", &error)) { /* 显式指定 JSON */ }
+if (!policy.loadFromTextFile("rules.txt", &error))  { /* 显式指定文本 */ }
+```
+
+- `loadFromFile` 按扩展名选择：`.json` → JSON，`.txt` / `.text` → 文本（扩展名不区分大小写）。
+- 加载成功后**整体替换**当前规则；加载失败时当前规则保持不变（先在临时实例中解析，全部成功后才提交）。
+- 空 JSON 数组、或只包含空行/注释的文本文件是合法的，会得到空规则表，此时所有动作都会被拒绝。
+- 同一文件内 `action` 重复、JSON 未知字段、字段类型错误、角色/权限名称为空、公开规则同时配置角色/权限等都会失败；`error` 会带文件路径及 JSON 的 `rules[i]` 或文本的 `line N` 定位。
+- JSON 的解析与文件读取由 Utils 提供（`Utils::File::Json::parseFile`）；文本由 `Utils::File::Input::readAllLines` 读取，不引入额外的 JSON 库。
+
+### JSON 格式
+
+根节点必须是**规则对象数组**。规则对象支持以下字段（区分大小写）：
+
+| 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- |
+| `action` | string | 是 | 非空动作名，同一文件内不能重复 |
+| `require_authentication` | bool | 否 | 默认 `true`；为 `false` 时表示公开规则，不能再配置 `roles` / `permissions` |
+| `roles` | string[] | 否 | 默认 `[]`；不能包含空字符串 |
+| `role_match` | `"any"` / `"all"` | 否 | 默认 `"any"` |
+| `permissions` | string[] | 否 | 默认 `[]`；不能包含空字符串 |
+| `permission_match` | `"any"` / `"all"` | 否 | 默认 `"any"` |
+
+未知字段会被拒绝，避免拼写错误悄悄生效。示例见 [example/rules.json](example/rules.json)：
+
+```json
+[
+  {
+    "action": "health.check",
+    "require_authentication": false
+  },
+  {
+    "action": "profile.view"
+  },
+  {
+    "action": "report.export",
+    "permissions": ["report.read", "report.export"],
+    "permission_match": "all"
+  },
+  {
+    "action": "billing.refund",
+    "roles": ["finance"],
+    "permissions": ["billing.refund"]
+  }
+]
+```
+
+省略 `require_authentication` 就是默认的 `true`；省略全部角色/权限字段等价于 `Requirement::authenticatedOnly()`。
+
+### 文本格式
+
+每行一条规则，动作名后跟要求子句，子句之间用空白分隔：
+
+```text
+# 注释
+health.check      public
+profile.view      authenticated
+course.edit       permission:any course.edit
+report.export     permission:all report.read report.export
+admin.users.list  role:any admin operator
+audit.review      role:all auditor security
+billing.refund    role:any finance permission:any billing.refund
+```
+
+语法：
+
+- `<action> public`：公开动作，`public` 必须是唯一要求。
+- `<action> authenticated`：仅需登录，`authenticated` 必须是唯一要求。
+- `role:any <role...>` / `role:all <role...>`：角色子句，至少一个角色名；同一行不能重复出现角色子句。
+- `permission:any <permission...>` / `permission:all <permission...>`：权限子句，至少一个权限码；同一行不能重复出现权限子句。
+- 角色子句和权限子句可以按任意顺序组合（两个维度仍需同时满足）。
+- 动作名、角色名、权限码以空白分隔，不能包含空白字符；子句关键字（`public`、`authenticated`、`role:*`、`permission:*`）不能用作名称。
+- 空行以及去掉前导空白后以 `#`、`;`、`//`、`/*` 开头的行视为注释；不支持行内注释。UTF-8 BOM 会被处理，兼容 CRLF。
+
+完整示例见 [example/rules.txt](example/rules.txt)。
+
 ## 目录结构
 
 ```text
@@ -73,11 +159,14 @@ ACL/
 │   └── AclExport.h                # 随源码提供的导出宏头（不依赖 CMake 生成）
 ├── source/
 │   ├── Acl.cpp                    # 规则引擎实现
+│   ├── AclFile.cpp                # JSON / 文本规则文件加载实现
 │   ├── AclTypes.cpp               # 公共类型与 Requirement 工厂实现
 │   └── AclDetail.h                # 内部校验辅助（不安装）
 ├── example/
 │   ├── CMakeLists.txt
-│   └── main.cpp                   # acl_example：演示 + 测试样例
+│   ├── main.cpp                   # acl_example：演示 + 测试样例
+│   ├── rules.json                 # JSON 规则文件示例
+│   └── rules.txt                  # 文本规则文件示例
 ├── test/
 │   └── test_acl.py                # Python 3 黑盒测试
 ├── .gitignore
@@ -120,7 +209,7 @@ python test\test_acl.py --exe build\example\Release\acl_example.exe
 python test\test_acl.py --exe build\example\Release\acl_example.exe -v
 ```
 
-没有 `--exe` 时，脚本按 `ACL_EXAMPLE` 环境变量、仓库 `build*` / `out*` 目录自动查找 `acl_example`。测试覆盖公开访问、未登录、仅登录、角色/权限的 Any/All、角色与权限组合、大小写敏感、未登记动作默认拒绝、规则覆盖和规则移除，共 21 个场景。
+没有 `--exe` 时，脚本按 `ACL_EXAMPLE` 环境变量、仓库 `build*` / `out*` 目录自动查找 `acl_example`。测试覆盖公开访问、未登录、仅登录、角色/权限的 Any/All、角色与权限组合、大小写敏感、未登记动作默认拒绝、规则覆盖和规则移除，共 21 个判定场景；另外验证 JSON / 文本示例文件加载、扩展名大小写自动识别、缺失文件及非法规则文件报错。
 
 动态库构建：
 
@@ -199,6 +288,18 @@ if (!result)
 }
 ```
 
+也可以直接从规则文件加载，成功后整体替换内存中的规则：
+
+```cpp
+acl::Acl filePolicy;
+std::string error;
+if (!filePolicy.loadFromFile("example/rules.json", &error))
+{
+    // error 包含失败文件路径和 rules[i] / line N 定位信息
+}
+const acl::Result fileResult = filePolicy.check("billing.refund", subject);
+```
+
 示例程序的输出协议：
 
 ```text
@@ -213,13 +314,15 @@ ACL_ERROR <message>                                   非法参数或异常（�
 .\build\example\Release\acl_example.exe
 .\build\example\Release\acl_example.exe --list
 .\build\example\Release\acl_example.exe --case role_and_permission_allowed
+.\build\example\Release\acl_example.exe --rules example\rules.json
+.\build\example\Release\acl_example.exe --rules example\rules.txt --case role_and_permission_allowed
 .\build\example\Release\acl_example.exe --help
 ```
 
 ## 线程安全
 
 - 规则配置完成后，只读的 `check` / `hasRule` 可以由多个线程并发调用。
-- `addRule` / `removeRule` / `clear` 不得与其它操作并发执行；如果需要在运行时更新规则，由调用方加锁，或使用独立实例。
+- `addRule` / `removeRule` / `clear` / `loadFrom*` 不得与其它操作并发执行；如果需要在运行时更新规则，由调用方加锁，或使用独立实例。
 
 ## 许可证
 

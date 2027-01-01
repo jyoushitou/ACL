@@ -5,6 +5,7 @@
   - 场景列表与预期场景集合一致
   - 每个场景的 Decision 与 reason 正确
   - 全量运行与单场景运行结果一致
+  - JSON / 文本规则文件加载成功，错误文件被拒绝
   - 非法参数、未知场景以非 0 退出码报告 ACL_ERROR
 
 默认按 --exe / ACL_EXAMPLE 环境变量 / 仓库 build*、out* 目录自动查找 acl_example。
@@ -26,6 +27,7 @@ from typing import Dict, List, Optional, Tuple
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 RESULT_RE = re.compile(r"ACL_RESULT case=(\S+) decision=(\S+) reason=(.*)$")
 CASE_RE = re.compile(r"ACL_CASE (\S+)")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # 场景名 -> (Decision, reason)；与 example/main.cpp 中的规则表一一对应
 EXPECTED: Dict[str, Tuple[str, str]] = {
@@ -82,10 +84,9 @@ def resolve_example(explicit: Optional[str] = None) -> Optional[Path]:
             raise FileNotFoundError("ACL_EXAMPLE 指向的文件不存在: {0}".format(path))
         return path
 
-    repo_root = Path(__file__).resolve().parent.parent
     candidates: List[Path] = []
     for pattern in ("build*", "out*"):
-        for directory in repo_root.glob(pattern):
+        for directory in REPO_ROOT.glob(pattern):
             if not directory.is_dir():
                 continue
             for name in _candidate_names():
@@ -130,6 +131,15 @@ class AclExampleTests(unittest.TestCase):
         if cls._workdir is not None:
             cls._workdir.cleanup()
             cls._workdir = None
+
+    @classmethod
+    def _write_rule_file(cls, name: str, content: str) -> Path:
+        if cls._workdir is None:
+            raise RuntimeError("测试夹具尚未初始化")
+        path = Path(cls._workdir.name) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
 
     @classmethod
     def run_example(cls, *args: str) -> subprocess.CompletedProcess:
@@ -191,8 +201,91 @@ class AclExampleTests(unittest.TestCase):
         completed = self.run_example("--help")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         output = ANSI_RE.sub("", completed.stdout)
-        for option in ("--list", "--case", "--help"):
+        for option in ("--rules", "--list", "--case", "--help"):
             self.assertIn(option, output)
+
+    def test_sample_json_and_text_files_match_policy(self) -> None:
+        expected = dict(EXPECTED)
+        # 示例规则文件保留 health.check，因此这个场景在文件模式下应放行
+        expected["removed_rule_fail_closed"] = ("Allow", "public access")
+        for filename in ("rules.json", "rules.txt"):
+            with self.subTest(file=filename):
+                rule_file = REPO_ROOT / "example" / filename
+                self.assertTrue(rule_file.is_file(), str(rule_file))
+                completed = self.run_example("--rules", str(rule_file))
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(parse_results(completed.stdout), expected)
+
+    def test_auto_detect_extension_is_case_insensitive(self) -> None:
+        json_file = self._write_rule_file(
+            "RULES.JSON",
+            '[{"action": "health.check", "require_authentication": false}]',
+        )
+        text_file = self._write_rule_file("RULES.TEXT", "health.check public\n")
+        for rule_file in (json_file, text_file):
+            with self.subTest(file=rule_file.name):
+                completed = self.run_example(
+                    "--rules", str(rule_file), "--case", "public_anonymous"
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(
+                    parse_results(completed.stdout),
+                    {"public_anonymous": ("Allow", "public access")},
+                )
+
+    def test_invalid_rule_files_are_rejected(self) -> None:
+        cases = [
+            ("bad.json", "[{]", "JSON rule file"),
+            (
+                "missing_action.json",
+                '[{"require_authentication": false}]',
+                "missing required field 'action'",
+            ),
+            (
+                "unknown_field.json",
+                '[{"action": "x", "unknown": true}]',
+                "unknown field 'unknown'",
+            ),
+            (
+                "public_roles.json",
+                '[{"action": "x", "require_authentication": false, "roles": ["admin"]}]',
+                "public rule",
+            ),
+            (
+                "duplicate.json",
+                '[{"action": "x", "require_authentication": false},'
+                ' {"action": "x", "require_authentication": false}]',
+                "duplicate action 'x'",
+            ),
+            ("missing_clause.txt", "health.check\n", "line 1"),
+            ("unknown_clause.txt", "health.check role:maybe admin\n", "line 1"),
+            (
+                "duplicate.txt",
+                "health.check public\nhealth.check authenticated\n",
+                "duplicate action 'health.check'",
+            ),
+            ("rules.conf", "health.check public\n", "unsupported rule file extension"),
+        ]
+        for file_name, content, expected_fragment in cases:
+            with self.subTest(file=file_name):
+                rule_file = self._write_rule_file(file_name, content)
+                completed = self.run_example(
+                    "--rules", str(rule_file), "--case", "public_anonymous"
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                output = ANSI_RE.sub("", completed.stdout + completed.stderr)
+                self.assertIn("ACL_ERROR", output)
+                self.assertIn(expected_fragment, output)
+                self.assertEqual(parse_results(completed.stdout), {})
+
+    def test_missing_rule_file_is_reported(self) -> None:
+        completed = self.run_example(
+            "--rules", "no_such_rules.json", "--case", "public_anonymous"
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        output = ANSI_RE.sub("", completed.stdout + completed.stderr)
+        self.assertIn("ACL_ERROR", output)
+        self.assertIn("no_such_rules.json", output)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
