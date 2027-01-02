@@ -7,13 +7,19 @@
 /// 输出协议（供 test/test_acl.py 做黑盒校验）：
 ///   ACL_CASE <name>                                       --list 列出的场景名
 ///   ACL_RESULT case=<name> decision=<...> reason=<...>    --case / 全量运行的判定结果
+///   ACL_INFO rules=<n>                                    --info 规则数量
+///   ACL_ACTION <name>                                     --info 按字典序输出动作名
+///   ACL_STRESS_OK checks=<n> reloads=<n>                  --stress --rules <path> 并发重载结果
 ///   ACL_ERROR <message>                                   非法参数或异常（退出码非 0）
 
 #include "Acl.h"
 #include "Utils.h"
 
+#include <atomic>
+#include <cstddef>
 #include <exception>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -51,6 +57,12 @@ namespace
         // 同一 action 再次 addRule 会覆盖旧规则，这里后一条生效
         policy.addRule("course.archive", acl::Requirement::anyPermission({"course.archive.legacy"}));
         policy.addRule("course.archive", acl::Requirement::anyPermission({"course.archive"}));
+
+        // 通配符规则：规则侧 `course.*`、主体侧 `reports.*` / `*` 都可以参与匹配
+        policy.addRule("course.manage", acl::Requirement::anyPermission({"course.*"}));
+        policy.addRule("reports.view", acl::Requirement::anyPermission({"reports.view"}));
+        policy.addRule("ops.restart", acl::Requirement::anyRole({"ops.*"}));
+        policy.addRule("admin.secret", acl::Requirement::anyPermission({"admin.secret"}));
 
         if (removePublicRule)
         {
@@ -100,6 +112,15 @@ namespace
             {"replaced_rule_new_permission_allowed", "course.archive",
              MakeSubject("u-1017", true, {}, {"course.archive"})},
             {"removed_rule_fail_closed", "health.check", MakeSubject("anonymous", false), true},
+            {"wildcard_required_permission_allowed", "course.manage",
+             MakeSubject("u-1018", true, {}, {"course.edit"})},
+            {"wildcard_required_permission_missing", "course.manage",
+             MakeSubject("u-1019", true, {}, {"lesson.edit"})},
+            {"wildcard_owned_permission_allowed", "reports.view",
+             MakeSubject("u-1020", true, {}, {"reports.*"})},
+            {"wildcard_owned_role_allowed", "ops.restart", MakeSubject("u-1021", true, {"ops.*"})},
+            {"wildcard_super_permission_allowed", "admin.secret",
+             MakeSubject("u-1022", true, {}, {"*"})},
         };
     }
 
@@ -119,6 +140,8 @@ namespace
             RunAll,
             RunCase,
             List,
+            Info,
+            Stress,
             Help
         };
 
@@ -176,6 +199,26 @@ namespace
                 options.mode = Options::Mode::List;
                 mode_specified = true;
             }
+            else if (argument == "--info")
+            {
+                if (mode_specified)
+                {
+                    error = "--info cannot be combined with another mode";
+                    return false;
+                }
+                options.mode = Options::Mode::Info;
+                mode_specified = true;
+            }
+            else if (argument == "--stress")
+            {
+                if (mode_specified)
+                {
+                    error = "--stress cannot be combined with another mode";
+                    return false;
+                }
+                options.mode = Options::Mode::Stress;
+                mode_specified = true;
+            }
             else if (argument == "--help" || argument == "-h")
             {
                 if (mode_specified)
@@ -196,6 +239,11 @@ namespace
             (options.mode == Options::Mode::List || options.mode == Options::Mode::Help))
         {
             error = "--rules can only be used when evaluating rules";
+            return false;
+        }
+        if (options.mode == Options::Mode::Stress && !options.rules_specified)
+        {
+            error = "--stress requires --rules <path>";
             return false;
         }
         return true;
@@ -242,12 +290,90 @@ namespace
     /// @brief 打印命令行用法
     void PrintUsage()
     {
-        Utils::Out::Release::outMsg("用法: acl_example [--rules <path>] [--list | --case <name> | --help]");
+        Utils::Out::Release::outMsg(
+            "用法: acl_example [--rules <path>] [--list | --case <name> | --info | --stress | --help]");
         Utils::Out::Release::outMsg("  不带参数      运行全部示例场景");
         Utils::Out::Release::outMsg("  --rules <path> 从 .json / .txt / .text 加载规则后判定（替换内置规则）");
         Utils::Out::Release::outMsg("  --list        每行输出一个场景名：ACL_CASE <name>");
         Utils::Out::Release::outMsg("  --case <name> 运行指定场景，输出 ACL_RESULT 标记");
+        Utils::Out::Release::outMsg("  --info        输出规则数量和按字典序排列的动作名");
+        Utils::Out::Release::outMsg("  --stress      并发读取并重载 --rules 文件，输出 ACL_STRESS_OK 标记");
         Utils::Out::Release::outMsg("  --help        显示本帮助");
+    }
+
+    /// @brief 输出现有规则数量和动作名，演示 ruleCount / actions / findRule
+    int PrintInfo(const acl::Acl& policy)
+    {
+        const std::vector<std::string> names = policy.actions();
+        Utils::Out::Release::outMsg("ACL_INFO rules=" + std::to_string(policy.ruleCount()));
+        for (const std::string& name : names)
+        {
+            if (!policy.findRule(name).has_value())
+            {
+                Utils::Out::Release::outErr("ACL_ERROR rule disappeared during info: " + name);
+                return 1;
+            }
+            Utils::Out::Release::outMsg("ACL_ACTION " + name);
+        }
+        return 0;
+    }
+
+    /// @brief 并发压力测试：读取线程持续 check 和拷贝快照，主线程反复从文件原子重载规则
+    int RunStress(acl::Acl& policy, const std::string& rules_path)
+    {
+        const acl::Subject anonymous = MakeSubject("stress-anonymous", false);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> failed{false};
+        std::atomic<std::size_t> checks{0};
+
+        std::vector<std::thread> readers;
+        readers.reserve(4);
+        for (int index = 0; index < 4; ++index)
+        {
+            readers.emplace_back([&policy, &anonymous, &stop, &failed, &checks]() {
+                while (!stop.load(std::memory_order_relaxed))
+                {
+                    const acl::Result result = policy.check("health.check", anonymous);
+                    const acl::Acl snapshot = policy;
+                    const acl::Result snapshot_result = snapshot.check("health.check", anonymous);
+                    if (result.decision != acl::Decision::Allow ||
+                        snapshot_result.decision != acl::Decision::Allow)
+                    {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    checks.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        std::size_t reloads = 0;
+        std::string reload_error;
+        for (int index = 0; index < 50; ++index)
+        {
+            if (!policy.loadFromFile(rules_path, &reload_error))
+            {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            ++reloads;
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_relaxed);
+        for (std::thread& reader : readers)
+        {
+            reader.join();
+        }
+
+        if (failed.load(std::memory_order_relaxed))
+        {
+            Utils::Out::Release::outErr("ACL_ERROR stress failed" +
+                                        (reload_error.empty() ? std::string() : ": " + reload_error));
+            return 1;
+        }
+        Utils::Out::Release::outMsg("ACL_STRESS_OK checks=" + std::to_string(checks.load()) +
+                                    " reloads=" + std::to_string(reloads));
+        return 0;
     }
 } // namespace
 
@@ -294,6 +420,21 @@ int main(int argc, char** argv)
                 return 2;
             }
             loaded_policy_ptr = &loaded_policy;
+        }
+
+        if (options.mode == Options::Mode::Info)
+        {
+            if (loaded_policy_ptr != nullptr)
+            {
+                return PrintInfo(*loaded_policy_ptr);
+            }
+            const acl::Acl built_in_policy = BuildPolicy();
+            return PrintInfo(built_in_policy);
+        }
+
+        if (options.mode == Options::Mode::Stress)
+        {
+            return RunStress(loaded_policy, options.rules_path);
         }
 
         if (options.mode == Options::Mode::RunCase)

@@ -35,5 +35,21 @@
     "action": "course.archive",
     "permissions": ["course.archive"],
     "permission_match": "any"
+  },
+  {
+    "action": "course.manage",
+    "permissions": ["course.*"]
+  },
+  {
+    "action": "reports.view",
+    "permissions": ["reports.view"]
+  },
+  {
+    "action": "ops.restart",
+    "roles": ["ops.*"]
+  },
+  {
+    "action": "admin.secret",
+    "permissions": ["admin.secret"]
   }
 ]

@@ -27,6 +27,9 @@ from typing import Dict, List, Optional, Tuple
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 RESULT_RE = re.compile(r"ACL_RESULT case=(\S+) decision=(\S+) reason=(.*)$")
 CASE_RE = re.compile(r"ACL_CASE (\S+)")
+INFO_RE = re.compile(r"ACL_INFO rules=(\d+)")
+ACTION_RE = re.compile(r"ACL_ACTION (\S+)")
+STRESS_RE = re.compile(r"ACL_STRESS_OK checks=(\d+) reloads=(\d+)")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # 场景名 -> (Decision, reason)；与 example/main.cpp 中的规则表一一对应
@@ -58,7 +61,30 @@ EXPECTED: Dict[str, Tuple[str, str]] = {
     ),
     "replaced_rule_new_permission_allowed": ("Allow", "permission requirements satisfied"),
     "removed_rule_fail_closed": ("Forbidden", "no rule registered for action: health.check"),
+    "wildcard_required_permission_allowed": ("Allow", "permission requirements satisfied"),
+    "wildcard_required_permission_missing": (
+        "Forbidden",
+        "missing any of required permissions: course.*",
+    ),
+    "wildcard_owned_permission_allowed": ("Allow", "permission requirements satisfied"),
+    "wildcard_owned_role_allowed": ("Allow", "role requirements satisfied"),
+    "wildcard_super_permission_allowed": ("Allow", "permission requirements satisfied"),
 }
+
+EXPECTED_ACTIONS = [
+    "admin.secret",
+    "admin.users.list",
+    "audit.review",
+    "billing.refund",
+    "course.archive",
+    "course.edit",
+    "course.manage",
+    "health.check",
+    "ops.restart",
+    "profile.view",
+    "report.export",
+    "reports.view",
+]
 
 
 def _candidate_names() -> Tuple[str, ...]:
@@ -201,8 +227,39 @@ class AclExampleTests(unittest.TestCase):
         completed = self.run_example("--help")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         output = ANSI_RE.sub("", completed.stdout)
-        for option in ("--rules", "--list", "--case", "--help"):
+        for option in ("--rules", "--list", "--case", "--info", "--stress", "--help"):
             self.assertIn(option, output)
+
+    def test_info_lists_builtin_and_file_rules(self) -> None:
+        for rule_file in (
+            None,
+            REPO_ROOT / "example" / "rules.json",
+            REPO_ROOT / "example" / "rules.txt",
+        ):
+            with self.subTest(file=str(rule_file)):
+                args = ["--info"]
+                if rule_file is not None:
+                    args += ["--rules", str(rule_file)]
+                completed = self.run_example(*args)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                output = ANSI_RE.sub("", completed.stdout)
+                self.assertEqual(INFO_RE.findall(output), [str(len(EXPECTED_ACTIONS))])
+                names = ACTION_RE.findall(output)
+                self.assertEqual(names, sorted(names), "动作名应按字典序返回")
+                self.assertEqual(names, EXPECTED_ACTIONS)
+
+    def test_concurrent_reload_is_safe(self) -> None:
+        completed = self.run_example(
+            "--rules", str(REPO_ROOT / "example" / "rules.json"), "--stress"
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        output = ANSI_RE.sub("", completed.stdout)
+        match = STRESS_RE.search(output)
+        self.assertIsNotNone(match, output)
+        checks = int(match.group(1))
+        reloads = int(match.group(2))
+        self.assertGreater(checks, 0)
+        self.assertEqual(reloads, 50)
 
     def test_sample_json_and_text_files_match_policy(self) -> None:
         expected = dict(EXPECTED)

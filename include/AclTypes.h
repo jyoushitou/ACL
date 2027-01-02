@@ -41,7 +41,10 @@ namespace acl
     ///          1. require_authentication=false 表示公开动作，此时 roles/permissions 必须为空；
     ///          2. 需要认证时，roles 与 permissions 若同时配置则两个维度都要满足（维度之间是 AND）；
     ///          3. 每个维度内按 role_match / permission_match 做 AnyOf 或 AllOf；
-    ///          4. 角色或权限列表为空表示不限制该维度；名称精确匹配、区分大小写；
+    ///          4. 角色或权限列表为空表示不限制该维度；名称默认精确匹配、区分大小写，
+    ///             名称中的 `*` 是通配符（匹配任意长度字符，包括空串），规则侧与主体侧都支持，
+    ///             例如规则 `course.*` 可匹配主体 `course.edit`，主体 `course.*` 也可匹配规则 `course.edit`；
+    ///             动作名本身不支持通配符；
     ///          5. 角色不会自动展开为权限，调用方需要先把角色对应的权限码放进 Subject::permissions。
     struct Requirement
     {
@@ -84,8 +87,8 @@ namespace acl
     {
         std::string id;                         ///< 主体标识，仅用于调用方关联与调试日志，不参与匹配
         bool authenticated = false;             ///< 是否已通过认证
-        std::vector<std::string> roles;         ///< 已展开的角色名
-        std::vector<std::string> permissions;   ///< 已展开的权限码
+        std::vector<std::string> roles;         ///< 已展开的角色名，可包含 `*` 通配符
+        std::vector<std::string> permissions;   ///< 已展开的权限码，可包含 `*` 通配符
     };
 
     /// @brief 一次鉴权的结果

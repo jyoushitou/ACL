@@ -11,3 +11,7 @@ admin.users.list  role:any admin operator
 audit.review      role:all auditor security
 billing.refund    role:any finance permission:any billing.refund
 course.archive    permission:any course.archive
+course.manage     permission:any course.*
+reports.view      permission:any reports.view
+ops.restart       role:any ops.*
+admin.secret      permission:any admin.secret
